@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <title>Carte Routes</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css"/>
+
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { font-family: sans-serif; background: #f5f5f5; }
+    
+    .header {
+      text-align: left;
+      margin-bottom: 0px;
+      animation: fadeUp 0.5s ease both;
+    }
+
+    h1 {
+    
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    color: #1E22AE;
+    line-height: 1;
+    margin-bottom: 6px;
+  }
+
+    #carte { width: 100%; height: 100vh; }
+
+    #status {
+      position: absolute;
+      top: 10px; right: 10px;
+      z-index: 1000;
+      background: white;
+      padding: 8px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.2);
+      max-width: 240px;
+    }
+    #status .point {
+      display: inline-block;
+      width: 10px; height: 10px;
+      border-radius: 50%;
+      margin-right: 5px;
+    }
+    #status .rouge { background: #e74c3c; }
+    #status .vert  { background: #27ae60; }
+
+    #legende {
+      position: absolute;
+      bottom: 30px; left: 10px;
+      z-index: 1000;
+      background: white;
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.2);
+    }
+    #legende div { margin: 4px 0; display: flex; align-items: center; gap: 8px; }
+    .trait { width: 24px; height: 4px; border-radius: 2px; }
+    .trait-rouge   { background: #e74c3c; }
+    .trait-vert    { background: #27ae60; }
+    .trait-commune { width: 24px; height: 2px; background: #888; opacity: 0.5; }
+
+    .tooltip-commune {
+      background: rgba(255,255,255,0.85);
+      border: none;
+      box-shadow: none;
+      font-size: 11px;
+      color: #555;
+      padding: 2px 6px;
+    }
+    .tooltip-commune::before { display: none; }
+  </style>
+</head>
+<body>
+<div class="header">  
+<h1><img src="https://cdn.maine-et-loire.fr/ecosysteme_ressources/2026-02-12/img/logo_anjou.svg" height="80">
+Carte du réseau départemental</h1>
+</div>
+<div id="carte"></div>
+<div id="status">⏳ En attente de Grist...</div>
+
+<div id="legende">
+  <div><span class="trait trait-rouge"></span> Routes signalées</div>
+  <div><span class="trait trait-vert"></span> Routes normales</div>
+  <div><span class="trait-commune"></span> Communes</div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://docs.getgrist.com/grist-plugin-api.js"></script>
+
+<script>
+  // ── Configuration ──────────────────────────────────────────────
+  const COMMUNES_URL    = "https://data.maine-et-loire.fr/api/explore/v2.1/catalog/datasets/224900019_communes-de-maine-et-loire/exports/geojson?lang=fr&timezone=Europe%2FBerlin";
+  const COL_GEOMETRIE   = "Geo_Shape";  // nom de la colonne géométrie dans Grist
+  const COL_ROUGE       = "rouge";      // nom de la colonne booléenne
+  const COL_AXE         = "rd_axe";     // nom de la route (pour le popup)
+  const COL_PLOD        = "rd_plod";    // PR début
+  const COL_PLOF        = "rd_plof";    // PR fin
+  const COL_COMMENTAIRE = "commentaire"; // commentaire affiché au survol
+  // ───────────────────────────────────────────────────────────────
+
+  const carte = L.map("carte").setView([47.35, -0.55], 9);
+
+  // Fond OpenStreetMap Standard atténué à ~40% via voile blanc
+  L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+    maxZoom: 19
+  }).addTo(carte);
+
+  // Voile blanc semi-transparent : ramène le fond à ~40% d'opacité visuelle
+  L.rectangle([[-90, -180], [90, 180]], {
+    color: "none",
+    fillColor: "#ffffff",
+    fillOpacity: 0.60,
+    interactive: false
+  }).addTo(carte);
+
+  let coucheRoutes = null;
+
+  // ── Chargement des communes (discret, une seule fois) ──────────
+  async function chargerCommunes() {
+    try {
+      const resp = await fetch(COMMUNES_URL);
+      if (!resp.ok) return;
+      const data = await resp.json();
+      L.geoJSON(data, {
+        style: {
+          color:       "#777777",
+          weight:      1,
+          opacity:     0.35,
+          fillColor:   "#aaaaaa",
+          fillOpacity: 0.04,
+          dashArray:   "4 4"
+        },
+        onEachFeature: function(feature, layer) {
+          const nom = feature.properties.nom_com
+                   || feature.properties.nom
+                   || feature.properties.libelle
+                   || "";
+          if (nom) layer.bindTooltip(nom, { sticky: true, className: "tooltip-commune" });
+        }
+      }).addTo(carte);
+    } catch(e) {
+      console.warn("Communes non chargées :", e);
+    }
+  }
+
+  // ── Rendu des routes depuis les enregistrements Grist ──────────
+  function afficherRoutes(records) {
+    if (coucheRoutes) carte.removeLayer(coucheRoutes);
+
+    let nbRouge = 0, nbVert = 0, nbErreur = 0;
+    const features = [];
+
+    for (const rec of records) {
+      const geoRaw = rec[COL_GEOMETRIE];
+      if (!geoRaw) continue;
+
+      let geometry;
+      try {
+        // La colonne peut contenir une chaîne JSON ou un objet déjà parsé
+        geometry = (typeof geoRaw === "string") ? JSON.parse(geoRaw) : geoRaw;
+      } catch(e) {
+        nbErreur++;
+        continue;
+      }
+
+      const rouge = !!rec[COL_ROUGE];
+      if (rouge) nbRouge++; else nbVert++;
+
+      features.push({
+        type: "Feature",
+        geometry: geometry,
+        properties: {
+          rd_axe:       rec[COL_AXE]          || "",
+          rd_plod:      rec[COL_PLOD]         || "",
+          rd_plof:      rec[COL_PLOF]         || "",
+          commentaire:  rec[COL_COMMENTAIRE]  || "",
+          rouge:        rouge
+        }
+      });
+    }
+
+    const geojson = { type: "FeatureCollection", features: features };
+
+    coucheRoutes = L.geoJSON(geojson, {
+      style: function(feature) {
+        const rouge = feature.properties.rouge;
+        return {
+          color:   rouge ? "#e74c3c" : "#27ae60",
+          weight:  rouge ? 4 : 2,
+          opacity: rouge ? 1 : 0.6
+        };
+      },
+      onEachFeature: function(feature, layer) {
+        const p = feature.properties;
+        layer.bindPopup(
+          "<strong>" + (p.rd_axe || "Route") + "</strong><br>" +
+          "Du PR : " + (p.rd_plod || "-") + " · Au PR : " + (p.rd_plof || "-") +
+          (p.commentaire ? "<hr style='margin:6px 0;border:none;border-top:1px solid #eee'><span style='color:#555;font-size:12px'>💬 " + p.commentaire + "</span>" : "")
+        );
+      }
+    }).addTo(carte);
+
+    coucheRoutes.bringToFront();
+
+    document.getElementById("status").innerHTML =
+      "<span class='point rouge'></span><strong>" + nbRouge + "</strong> tronçon(s) signalé(s)<br>" +
+      "<span class='point vert'></span><strong>" + nbVert + "</strong> tronçon(s) normal(aux)" +
+      (nbErreur > 0 ? "<br><small>⚠️ " + nbErreur + " géométrie(s) ignorée(s)</small>" : "");
+  }
+
+  // ── Connexion à Grist ──────────────────────────────────────────
+  grist.ready({
+    requiredAccess: "read table",
+    columns: [
+      { name: COL_GEOMETRIE, title: "Géométrie",   type: "Text"    },
+      { name: COL_ROUGE,     title: "Rouge",        type: "Bool"    },
+      { name: COL_AXE,       title: "Axe route",   type: "Text"    },
+      { name: COL_PLOD,      title: "PR début",    type: "Text"    },
+      { name: COL_PLOF,      title: "PR fin",      type: "Text"    },
+      { name: COL_COMMENTAIRE, title: "Commentaire", type: "Text"    }
+    ]
+  });
+
+  // Mise à jour instantanée à chaque modification dans Grist
+  grist.onRecords(function(records) {
+    document.getElementById("status").innerHTML = "🔄 Mise à jour...";
+    afficherRoutes(records);
+  });
+
+  // Charger les communes au démarrage (indépendant de Grist)
+  chargerCommunes();
+</script>
+</body>
+</html>
